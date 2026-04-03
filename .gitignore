@@ -1,0 +1,8 @@
+*.mp3
+*.mp4
+*.m4a
+*.wav
+*.pdf
+__pycache__/
+*.pyc
+.DS_Store
