@@ -8,6 +8,7 @@ Usage:
   python pdf2speech.py paper.pdf --speed 1.3 --voice af_bella
   python pdf2speech.py paper.pdf --audio-only
   python pdf2speech.py paper.pdf --no-references --speed 1.5
+  python pdf2speech.py paper.pdf --podcast            # direct MP3 + podcast MP3
 """
 
 import argparse
@@ -354,6 +355,155 @@ def wav_to_m4a(wav_path: str, out_path: str, bitrate: str = "192k"):
 
 
 # ---------------------------------------------------------------------------
+# Podcast: LLM script generation + two-voice synthesis
+# ---------------------------------------------------------------------------
+
+_PODCAST_SYSTEM = (
+    "You are an expert podcast script writer for science communication. "
+    "Your podcasts make complex research accessible and engaging to a broad audience."
+)
+
+_PODCAST_PROMPT = """\
+Create an engaging podcast episode about this scientific paper.
+Write a natural conversation between HOST (a curious science journalist) \
+and GUEST (the paper's lead researcher).
+Cover the key ideas, methodology, surprising findings, and real-world implications.
+
+STRICT FORMAT — every line must be exactly one of:
+HOST: <text>
+GUEST: <text>
+
+Rules:
+- 13 to 15 exchanges total, alternating HOST then GUEST
+- Each turn: 2–4 sentences, conversational and jargon-free
+- No markdown, asterisks, stage directions, or blank lines between turns
+- Open with HOST welcoming the audience and introducing the paper topic
+
+Paper content:
+{text}
+
+Begin the transcript now:"""
+
+
+def generate_podcast_script(text: str,
+                             model_name: str = "Qwen/Qwen2.5-7B-Instruct") -> str:
+    """Use a Qwen instruct model to convert paper text into a HOST/GUEST podcast script."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    print(f"\n  Model : {model_name}")
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_name,
+        torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+        device_map="auto",
+    )
+
+    # Limit input to ~12 k chars to stay well within context budget
+    paper_excerpt = text[:12000]
+    if len(text) > 12000:
+        paper_excerpt += "\n\n[... paper continues ...]"
+
+    messages = [
+        {"role": "system", "content": _PODCAST_SYSTEM},
+        {"role": "user",   "content": _PODCAST_PROMPT.format(text=paper_excerpt)},
+    ]
+    input_text = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    inputs = tokenizer(input_text, return_tensors="pt").to(model.device)
+
+    print("  Generating podcast script (this may take a minute)...")
+    with torch.no_grad():
+        output_ids = model.generate(
+            **inputs,
+            max_new_tokens=2048,
+            temperature=0.7,
+            top_p=0.9,
+            do_sample=True,
+            pad_token_id=tokenizer.eos_token_id,
+        )
+
+    generated = tokenizer.decode(
+        output_ids[0][inputs.input_ids.shape[1]:],
+        skip_special_tokens=True,
+    )
+    return generated.strip()
+
+
+def parse_podcast_script(script: str) -> list[tuple[str, str]]:
+    """Parse HOST:/GUEST: lines into (speaker, text) tuples."""
+    turns = []
+    for line in script.splitlines():
+        line = line.strip()
+        upper = line.upper()
+        if upper.startswith("HOST:"):
+            txt = line[5:].strip()
+            if txt:
+                turns.append(("HOST", txt))
+        elif upper.startswith("GUEST:"):
+            txt = line[6:].strip()
+            if txt:
+                turns.append(("GUEST", txt))
+    return turns
+
+
+def synthesize_podcast(script: str, out_mp3: str,
+                        host_voice: str = "af_bella",
+                        guest_voice: str = "am_michael",
+                        speed: float = 1.0):
+    """Synthesise a two-voice podcast from a HOST/GUEST script and save as MP3."""
+    import numpy as np
+    import soundfile as sf
+    from kokoro import KPipeline
+
+    turns = parse_podcast_script(script)
+    if not turns:
+        raise RuntimeError(
+            "No HOST:/GUEST: lines found in the generated script.\n"
+            "Raw output:\n" + script[:800]
+        )
+
+    print(f"  {len(turns)} turns  (host={host_voice}, guest={guest_voice})")
+
+    # One KPipeline per lang_code (American vs British)
+    _pipe_cache: dict[str, KPipeline] = {}
+
+    def _pipeline(voice: str) -> KPipeline:
+        lang = "b" if voice.startswith("b") else "a"
+        if lang not in _pipe_cache:
+            _pipe_cache[lang] = KPipeline(lang_code=lang)
+        return _pipe_cache[lang]
+
+    silence = np.zeros(int(0.45 * 24000), dtype=np.float32)
+    audio_parts: list[np.ndarray] = []
+
+    for i, (speaker, text) in enumerate(turns, 1):
+        voice = host_voice if speaker == "HOST" else guest_voice
+        print(f"  [{i:>2}/{len(turns)}] {speaker}: {text[:70]}...")
+        turn_chunks = [chunk for _, _, chunk in _pipeline(voice)(text, voice=voice, speed=speed)]
+        if turn_chunks:
+            audio_parts.append(np.concatenate(turn_chunks))
+            audio_parts.append(silence)
+
+    if not audio_parts:
+        raise RuntimeError("No audio synthesised for podcast.")
+
+    full_audio = np.concatenate(audio_parts)
+    duration = len(full_audio) / 24000
+    print(f"  Podcast audio: {duration / 60:.1f} min")
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        tmp_wav = f.name
+    try:
+        sf.write(tmp_wav, full_audio, samplerate=24000)
+        wav_to_mp3(tmp_wav, out_mp3)
+    finally:
+        if os.path.exists(tmp_wav):
+            os.unlink(tmp_wav)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -387,6 +537,10 @@ Examples
 
   # Save as M4A (native Apple format, plays in QuickTime)
   python pdf2speech.py paper.pdf --m4a
+
+  # Generate direct MP3 + AI podcast MP3 (Q&A format, two voices)
+  python pdf2speech.py paper.pdf --podcast
+  python pdf2speech.py https://arxiv.org/pdf/2506.10947.pdf --podcast --speed 1.2
         """
     )
     parser.add_argument("pdf", nargs="?", help="Input PDF file path or URL (http/https)")
@@ -418,6 +572,26 @@ Examples
     parser.add_argument(
         "--list-voices", action="store_true",
         help="Print available voices and exit."
+    )
+    # Podcast mode
+    parser.add_argument(
+        "--podcast", action="store_true",
+        help=(
+            "Generate TWO MP3 files: a direct transcription (<stem>.mp3) "
+            "and a Q&A podcast version (<stem>_podcast.mp3) written by an LLM."
+        ),
+    )
+    parser.add_argument(
+        "--podcast-model", default="Qwen/Qwen2.5-7B-Instruct", metavar="MODEL",
+        help="HuggingFace model for podcast script generation (default: Qwen/Qwen2.5-7B-Instruct).",
+    )
+    parser.add_argument(
+        "--host-voice", default="af_bella", metavar="VOICE",
+        help="Kokoro voice for the podcast HOST (default: af_bella).",
+    )
+    parser.add_argument(
+        "--guest-voice", default="am_michael", metavar="VOICE",
+        help="Kokoro voice for the podcast GUEST (default: am_michael).",
     )
 
     args = parser.parse_args()
@@ -469,11 +643,14 @@ Examples
         sys.exit("Error: --audio-only, --mp3, and --m4a are mutually exclusive.")
 
     def _stem_path(suffix):
-        return Path(url_stem + suffix) if is_url else pdf_path.with_suffix(suffix)
+        # suffix may be ".mp3" or "_podcast.mp3" — always append to stem
+        if is_url:
+            return Path(url_stem + suffix)
+        return pdf_path.parent / (pdf_path.stem + suffix)
 
     if args.output:
         out_path = Path(args.output).expanduser().resolve()
-    elif args.mp3:
+    elif args.mp3 or args.podcast:
         out_path = _stem_path(".mp3")
     elif args.m4a:
         out_path = _stem_path(".m4a")
@@ -482,9 +659,15 @@ Examples
     else:
         out_path = _stem_path(".mp4")
 
+    podcast_out = _stem_path("_podcast.mp3") if args.podcast else None
+
     print(f"\n{'='*60}")
     print(f"  PDF  : {pdf_display_name}")
-    print(f"  Out  : {out_path.name}")
+    if args.podcast:
+        print(f"  Out  : {out_path.name}  +  {podcast_out.name}")
+        print(f"  Mode : direct transcription  +  AI podcast (Q&A)")
+    else:
+        print(f"  Out  : {out_path.name}")
     print(f"  Voice: {args.voice}  |  Speed: {args.speed}x")
     print(f"  Skip references: {args.no_references}")
     print(f"{'='*60}\n")
@@ -499,24 +682,23 @@ Examples
     print("Step 2/3  Preprocessing text...")
     clean_text = preprocess_text(raw_text)
     word_count = len(clean_text.split())
-    # Rough reading time estimate at 150 wpm baseline adjusted for speed
     est_min = word_count / (150 * args.speed)
     print(f"  {word_count:,} words  →  estimated audio length: ~{est_min:.0f} min\n")
 
-    # 3. TTS
-    print("Step 3/3  Synthesising speech...")
+    # 3. TTS — direct transcription
+    print("Step 3/3  Synthesising speech (direct transcription)...")
     if args.audio_only:
         generate_audio(clean_text, str(out_path), voice=args.voice, speed=args.speed)
-    elif args.mp3 or args.m4a:
+    elif args.mp3 or args.m4a or args.podcast:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
             tmp_wav = f.name
         try:
             generate_audio(clean_text, tmp_wav, voice=args.voice, speed=args.speed)
             print()
-            if args.mp3:
-                wav_to_mp3(tmp_wav, str(out_path))
-            else:
+            if args.m4a:
                 wav_to_m4a(tmp_wav, str(out_path))
+            else:
+                wav_to_mp3(tmp_wav, str(out_path))
         finally:
             if os.path.exists(tmp_wav):
                 os.unlink(tmp_wav)
@@ -531,7 +713,31 @@ Examples
             if os.path.exists(tmp_wav):
                 os.unlink(tmp_wav)
 
-    print(f"\nDone!  →  {out_path}\n")
+    print(f"\n  Direct transcription  →  {out_path}" if args.podcast else f"\nDone!  →  {out_path}")
+
+    # 4. Podcast mode — LLM script + two-voice TTS
+    if args.podcast:
+        print("\nStep 4/4  Generating podcast version...")
+        print(f"  Loading Qwen model for script generation...")
+        podcast_script = generate_podcast_script(clean_text, model_name=args.podcast_model)
+
+        print("\n--- Generated podcast script (preview) ---")
+        for line in podcast_script.splitlines()[:10]:
+            print(" ", line)
+        print("  ...")
+        print("-------------------------------------------\n")
+
+        print("  Synthesising podcast audio (two voices)...")
+        synthesize_podcast(
+            podcast_script,
+            str(podcast_out),
+            host_voice=args.host_voice,
+            guest_voice=args.guest_voice,
+            speed=args.speed,
+        )
+        print(f"\n  Podcast (Q&A)         →  {podcast_out}")
+
+    print(f"\nDone!\n")
 
     # Clean up temp downloaded PDF if applicable
     if _tmp_pdf and os.path.exists(_tmp_pdf.name):
