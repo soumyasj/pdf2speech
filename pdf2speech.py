@@ -56,24 +56,140 @@ def download_pdf(url: str, dest_path: str):
 # PDF extraction
 # ---------------------------------------------------------------------------
 
+_CAPTION_RE = re.compile(r'^\s*(figure|fig\.|table)\s*\d', re.IGNORECASE)
+
+
+def _block_font_sizes(page) -> dict:
+    """Map each text block's number to its largest span font size."""
+    sizes = {}
+    for blk in page.get_text("dict")["blocks"]:
+        if blk.get("type") != 0:
+            continue
+        spans = [s["size"] for line in blk["lines"] for s in line["spans"]]
+        if spans:
+            sizes[blk["number"]] = max(spans)
+    return sizes
+
+
+def _detect_column_margins(pages_blocks, page_width: float) -> tuple[float, float] | None:
+    """
+    Find the two dominant left-margin x0 values (one per column) shared by real
+    body-text blocks across a document, by clustering x0 to the nearest 5pt bucket.
+    Returns (left_x, right_x) or None if no clear two-column pattern is found.
+    """
+    from collections import Counter
+
+    mid_x = page_width / 2
+    left_counts, right_counts = Counter(), Counter()
+    for blocks in pages_blocks:
+        for b in blocks:
+            x0, x1 = b[0], b[2]
+            if (x1 - x0) / page_width > 0.6:
+                continue
+            bucket = round(x0 / 5) * 5
+            if (x0 + x1) / 2 < mid_x:
+                left_counts[bucket] += 1
+            else:
+                right_counts[bucket] += 1
+
+    if not left_counts or not right_counts:
+        return None
+    return left_counts.most_common(1)[0][0], right_counts.most_common(1)[0][0]
+
+
+def _sort_blocks_two_column(blocks, page_width: float, margins: tuple[float, float] | None = None) -> list:
+    """
+    Sort text blocks for a page that may have a two-column layout.
+    Full-width blocks (title, abstract, headings) are interleaved by y-position;
+    column blocks are read left-column-first, then right-column.
+    Blocks that don't align to a known column margin (e.g. text labels embedded
+    in figures/diagrams) are dropped unless they look like a figure/table caption.
+    """
+    mid_x = page_width / 2
+    margin_tol = 12.0
+
+    full_width, aligned_left, aligned_right, misaligned = [], [], [], []
+    for b in blocks:
+        x0, y0, x1, y1 = b[0], b[1], b[2], b[3]
+        width_fraction = (x1 - x0) / page_width
+        if width_fraction > 0.6:
+            full_width.append(b)
+        elif (x0 + x1) / 2 < mid_x:
+            if margins is None or abs(x0 - margins[0]) <= margin_tol:
+                aligned_left.append(b)
+            else:
+                misaligned.append((b, "left"))
+        else:
+            if margins is None or abs(x0 - margins[1]) <= margin_tol:
+                aligned_right.append(b)
+            else:
+                misaligned.append((b, "right"))
+
+    # Off-margin blocks are either legit content set in body-size type (a
+    # centered title, an equation, a block quote) or small-font labels
+    # embedded in a figure/diagram. Font size — not position — tells them
+    # apart, since diagram labels are almost always smaller than body text.
+    body_sizes = [b[7] for b in aligned_left + aligned_right if len(b) > 7]
+    body_size = sorted(body_sizes)[len(body_sizes) // 2] if body_sizes else 0
+    for b, side in misaligned:
+        target = aligned_left if side == "left" else aligned_right
+        size = b[7] if len(b) > 7 else body_size
+        if _CAPTION_RE.match(b[4].strip()) or size >= body_size - 0.5:
+            target.append(b)
+
+    left_col, right_col = aligned_left, aligned_right
+
+    # If there are almost no column blocks, fall back to plain y-sort
+    if len(left_col) + len(right_col) < 2:
+        return sorted(blocks, key=lambda b: (b[1], b[0]))
+
+    left_col.sort(key=lambda b: b[1])
+    right_col.sort(key=lambda b: b[1])
+    full_width.sort(key=lambda b: b[1])
+
+    # Interleave full-width sentinels with column text using y-position
+    result = []
+    fw_idx = 0
+    for col_block in left_col + right_col:
+        while fw_idx < len(full_width) and full_width[fw_idx][1] < col_block[1]:
+            result.append(full_width[fw_idx])
+            fw_idx += 1
+        result.append(col_block)
+    result.extend(full_width[fw_idx:])
+    return result
+
+
 def extract_text_from_pdf(pdf_path: str, skip_references: bool = True) -> tuple[str, str]:
     """
     Extract text from a PDF. Returns (title, body_text).
-    Handles multi-column layouts via PyMuPDF block sorting.
+    Handles two-column academic layouts by reading left column before right.
     """
     import fitz  # PyMuPDF
 
     doc = fitz.open(pdf_path)
-    all_blocks = []
 
+    pages_blocks = []
     for page in doc:
-        # get_text("blocks") returns (x0, y0, x1, y1, text, block_no, block_type)
-        blocks = page.get_text("blocks", sort=True)
-        for b in blocks:
-            if b[6] == 0:  # text block, not image
-                txt = b[4].strip()
-                if txt:
-                    all_blocks.append(txt)
+        # get_text("blocks") returns (x0, y0, x1, y1, text, block_no, block_type);
+        # append each block's max font size as an 8th element for figure/diagram filtering.
+        raw_blocks = page.get_text("blocks", sort=False)
+        font_sizes = _block_font_sizes(page)
+        pages_blocks.append([
+            b + (font_sizes.get(b[5], 0),)
+            for b in raw_blocks if b[6] == 0 and b[4].strip()
+        ])
+
+    page_width = doc[0].rect.width if len(doc) else 0
+    margins = _detect_column_margins(pages_blocks, page_width) if page_width else None
+
+    all_blocks = []
+    for page, text_blocks in zip(doc, pages_blocks):
+        if not text_blocks:
+            continue
+        for b in _sort_blocks_two_column(text_blocks, page.rect.width, margins):
+            txt = b[4].strip()
+            if txt:
+                all_blocks.append(txt)
 
     doc.close()
 
@@ -173,6 +289,69 @@ def split_into_chunks(text: str, max_chars: int = 400) -> list[str]:
 # ---------------------------------------------------------------------------
 # TTS — Kokoro
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Google Drive upload
+# ---------------------------------------------------------------------------
+
+GDRIVE_FOLDER_ID = "1VdPiHKs4U0MfcsnwMeX0BGt-d9vqdUhZ"
+_GDRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+_GDRIVE_TOKEN_PATH = Path(__file__).parent / ".gdrive_token.json"
+_GDRIVE_CREDS_PATH = Path(__file__).parent / "gdrive_credentials.json"
+
+
+def _gdrive_service():
+    """Return an authenticated Google Drive service, running OAuth flow if needed."""
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from googleapiclient.discovery import build
+
+    creds = None
+    if _GDRIVE_TOKEN_PATH.exists():
+        creds = Credentials.from_authorized_user_file(str(_GDRIVE_TOKEN_PATH), _GDRIVE_SCOPES)
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not _GDRIVE_CREDS_PATH.exists():
+                raise FileNotFoundError(
+                    f"Google Drive credentials not found at {_GDRIVE_CREDS_PATH}\n"
+                    "Download OAuth 2.0 credentials from Google Cloud Console and save as gdrive_credentials.json"
+                )
+            flow = InstalledAppFlow.from_client_secrets_file(str(_GDRIVE_CREDS_PATH), _GDRIVE_SCOPES)
+            creds = flow.run_local_server(port=0)
+        _GDRIVE_TOKEN_PATH.write_text(creds.to_json())
+
+    return build("drive", "v3", credentials=creds)
+
+
+def upload_to_gdrive(file_path: str, folder_id: str = GDRIVE_FOLDER_ID) -> str:
+    """Upload a file to Google Drive and return its shareable URL."""
+    from googleapiclient.http import MediaFileUpload
+    import mimetypes
+
+    path = Path(file_path)
+    mime_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+
+    print(f"\nUploading to Google Drive...")
+    service = _gdrive_service()
+
+    file_metadata = {"name": path.name, "parents": [folder_id]}
+    media = MediaFileUpload(str(path), mimetype=mime_type, resumable=True)
+
+    uploaded = service.files().create(
+        body=file_metadata,
+        media_body=media,
+        fields="id, name, webViewLink",
+    ).execute()
+
+    url = uploaded.get("webViewLink", f"https://drive.google.com/file/d/{uploaded['id']}/view")
+    print(f"Uploaded: {uploaded['name']}")
+    print(f"  → {url}")
+    return url
+
 
 VOICES = {
     # American English
@@ -593,6 +772,14 @@ Examples
         "--guest-voice", default="am_michael", metavar="VOICE",
         help="Kokoro voice for the podcast GUEST (default: am_michael).",
     )
+    parser.add_argument(
+        "--no-upload", action="store_true",
+        help="Skip automatic Google Drive upload after generation.",
+    )
+    parser.add_argument(
+        "--gdrive-folder", default=GDRIVE_FOLDER_ID, metavar="FOLDER_ID",
+        help=f"Google Drive folder ID to upload to (default: {GDRIVE_FOLDER_ID}).",
+    )
 
     args = parser.parse_args()
 
@@ -715,6 +902,13 @@ Examples
 
     print(f"\n  Direct transcription  →  {out_path}" if args.podcast else f"\nDone!  →  {out_path}")
 
+    # Upload direct output (skip WAV — upload MP3/M4A/MP4 only)
+    if not args.no_upload and not args.audio_only:
+        try:
+            upload_to_gdrive(str(out_path), folder_id=args.gdrive_folder)
+        except Exception as e:
+            print(f"Warning: Google Drive upload failed — {e}")
+
     # 4. Podcast mode — LLM script + two-voice TTS
     if args.podcast:
         print("\nStep 4/4  Generating podcast version...")
@@ -736,6 +930,12 @@ Examples
             speed=args.speed,
         )
         print(f"\n  Podcast (Q&A)         →  {podcast_out}")
+
+        if not args.no_upload:
+            try:
+                upload_to_gdrive(str(podcast_out), folder_id=args.gdrive_folder)
+            except Exception as e:
+                print(f"Warning: Google Drive upload failed for podcast — {e}")
 
     print(f"\nDone!\n")
 
